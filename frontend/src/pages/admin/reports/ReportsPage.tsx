@@ -1,605 +1,73 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowRight, Phone, Plus, Search } from "lucide-react";
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import api from "@/lib/api";
 import { AuthGuard } from "@/components/admin/AuthGuard";
 import AdminLayout from "@/components/admin/AdminLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { DatePicker } from "@/components/ui/date-picker";
-import { TrendingUp, TrendingDown, Minus, Loader2 } from "lucide-react";
-import { studioNow, studioTodayKey } from "@/lib/utils";
+import { useToast } from "@/hooks/use-toast";
+import { ReportDateFilter } from "@/components/admin/reports/ReportDateFilter";
+import { ReportKpiCard } from "@/components/admin/reports/ReportKpiCard";
+import { ReportsHeader } from "@/components/admin/reports/ReportsHeader";
+import { exportRowsToCsv, formatMXN, formatNumber, formatPercent, getOccupancyBadgeTone, REPORT_PALETTE } from "@/components/admin/reports/reportPalette";
 
-// Rango por defecto: del día 1 del mes actual a hoy en CDMX.
-const todayStr = () => studioTodayKey();
-const monthStartStr = () => `${studioTodayKey().slice(0, 8)}01`;
+const todayKey = () => new Date().toISOString().slice(0, 10);
+const monthStart = () => `${todayKey().slice(0, 8)}01`;
+const dateLabel = (value: unknown) => value ? new Date(`${String(value).slice(0, 10)}T12:00:00`).toLocaleDateString("es-MX", { day: "2-digit", month: "short" }) : "—";
+const timeLabel = (value: unknown) => String(value || "").slice(0, 5) || "—";
 
-/* ───────────────────────── tipos ───────────────────────── */
-type OverviewData = {
-  activeMembers: number;
-  monthlyRevenue: number;
-  monthlyBookings: number;
-  monthlyAttended: number;
-  monthlyNoShows: number;
-  upcomingClasses: number;
-  classOccupancyRate: number | null;
-  classesBookedPast: number;
-  newMembersThisMonth: number;
-  reviewsTotal: number;
-  reviewsPending: number;
-  reviewsThisMonth: number;
-  reviewsAverage: number;
-};
-type RevenueRow = { month: string; amount: number | string; count: number | string };
-type ClassRow = {
-  name: string;
-  classesTotal: number;
-  classesUpcoming: number;
-  classesDone: number;
-  bookings: number;
-  attended: number;
-  noShows: number;
-  cancelled: number;
-};
-type InstructorRow = {
-  id: string;
-  name: string;
-  classesUpcoming: number;
-  classesDone: number;
-  uniqueStudents: number;
-  attended: number;
-};
-type RetentionData = { total: number; newThisMonth: number };
+function Panel({ title, subtitle, children, className = "" }: { title: string; subtitle?: string; children: React.ReactNode; className?: string }) {
+  return <Card className={`overflow-hidden border-[#3B0E1A]/12 bg-white/75 ${className}`}><CardHeader className="border-b border-[#3B0E1A]/8 pb-3"><CardTitle className="text-sm font-semibold uppercase tracking-[0.12em] text-[#260910]/75">{title}</CardTitle>{subtitle && <p className="mt-1 text-xs text-[#260910]/50">{subtitle}</p>}</CardHeader><CardContent className="pt-4">{children}</CardContent></Card>;
+}
+function Empty({ text = "No hay datos para este periodo." }: { text?: string }) { return <div className="flex min-h-32 items-center justify-center text-center text-sm text-[#260910]/55">{text}</div>; }
+function LoadingReport() { return <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{[1, 2, 3, 4].map((key) => <Skeleton key={key} className="h-28 rounded-2xl" />)}</div>; }
+function OccupancyBadge({ rate }: { rate: unknown }) { const tone = getOccupancyBadgeTone(rate); return <span className={`rounded-full border px-2 py-1 text-[10px] font-semibold ${tone.className}`}>{tone.label} · {formatPercent(rate)}</span>; }
 
-/* ───────────────────────── helpers ───────────────────────── */
-const safeArray = <T,>(v: any): T[] => (Array.isArray(v) ? (v as T[]) : []);
-const n = (v: any) => Number(v ?? 0);
-const money = (v: number) =>
-  v.toLocaleString("es-MX", { style: "currency", currency: "MXN", minimumFractionDigits: 2 });
-// El backend devuelve el mes como "2026-05-01T00:00:00.000Z" (medianoche UTC
-// del día 1). NO debe parsearse con new Date() y reformatearse en la zona del
-// navegador: en México (UTC-6) la medianoche UTC del 1-may cae el 30-abr, así
-// que cada mes se mostraba corrido uno hacia atrás ("abril" en vez de "mayo").
-// Tomamos solo año-mes del string y construimos la fecha en hora local.
-const monthDateFromRaw = (raw: any): Date | null => {
-  if (raw == null) return null;
-  const m = String(raw).match(/^(\d{4})-(\d{2})/);
-  if (!m) {
-    const d = new Date(raw);
-    return Number.isNaN(d.getTime()) ? null : d;
-  }
-  // mes - 1 (0-indexado), día 1, mediodía local para evitar bordes de DST.
-  return new Date(Number(m[1]), Number(m[2]) - 1, 1, 12, 0, 0);
-};
-const fmtMonthLong = (raw: any) => {
-  const d = monthDateFromRaw(raw);
-  if (!d) return String(raw ?? "—");
-  return new Intl.DateTimeFormat("es-MX", { month: "long", year: "numeric" }).format(d);
-};
-const fmtMonthShort = (raw: any) => {
-  const d = monthDateFromRaw(raw);
-  if (!d) return String(raw ?? "—");
-  return new Intl.DateTimeFormat("es-MX", { month: "short", year: "2-digit" })
-    .format(d)
-    .replace(".", "");
-};
+function OverviewView({ data }: { data: any }) {
+  const pulse = data.classPulse || {};
+  return <div className="space-y-5">
+    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><ReportKpiCard label="Ingresos" value={data.income} kind="money" hint="Cobros aprobados" tone="primary" /><ReportKpiCard label="Egresos" value={data.expenses} kind="money" hint="Solo pagados" tone="alert" invertDeltaColor /><ReportKpiCard label="Utilidad neta" value={data.net} kind="money" hint={`Margen ${formatPercent(data.margin)}`} /><ReportKpiCard label="Miembros activos" value={data.members?.active} hint={`+${formatNumber(data.members?.newMembers)} nuevos`} tone="positive" /></div>
+    <Panel title="Pulso operativo a nivel clases" subtitle="La capacidad, la asistencia y los no-shows del periodo seleccionado."><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><ReportKpiCard label="Ocupación de sala" value={pulse.occupancyRate} kind="percent" hint={`${formatNumber(pulse.booked)} reservas / ${formatNumber(pulse.capacity)} lugares`} /><ReportKpiCard label="Check-in real" value={pulse.checkinRate} kind="percent" hint={`${formatNumber(pulse.attended)} asistencias`} tone="positive" /><ReportKpiCard label="Llenas vs bajas" value={`${formatNumber(pulse.fullClasses)} / ${formatNumber(pulse.lowOccupancyClasses)}`} hint="≥95% vs <40%" /><ReportKpiCard label="No-shows" value={pulse.noShows} hint={`${formatNumber(pulse.waitlist)} en lista de espera`} tone="alert" invertDeltaColor /></div></Panel>
+    <div className="grid gap-5 lg:grid-cols-[1.4fr_0.6fr]"><Panel title="Tendencia financiera" subtitle="Últimos meses disponibles"><ResponsiveContainer width="100%" height={260}><BarChart data={data.monthlyTrend || []}><CartesianGrid strokeDasharray="3 3" stroke="#3B0E1A12" /><XAxis dataKey="month" tickFormatter={(v) => String(v).slice(5)} fontSize={11} /><YAxis fontSize={11} tickFormatter={(v) => `$${v}`} /><Tooltip formatter={(v: number) => formatMXN(v)} /><Bar dataKey="income" name="Ingresos" fill={REPORT_PALETTE.primary} radius={[4, 4, 0, 0]} /><Bar dataKey="expenses" name="Egresos" fill={REPORT_PALETTE.alert} radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></Panel><Panel title="Disciplinas" subtitle="Dónde se está usando la sala"><div className="space-y-3">{(data.classTypes || []).slice(0, 6).map((row: any) => <div key={row.key} className="flex items-center justify-between gap-3 border-b border-[#3B0E1A]/8 pb-2 last:border-0"><div><p className="text-sm font-semibold text-[#1A060B]">{row.key}</p><p className="text-[11px] text-[#260910]/55">{formatNumber(row.classes)} clases · {formatNumber(row.booked)} reservas</p></div><OccupancyBadge rate={row.occupancyRate} /></div>)}{!data.classTypes?.length && <Empty />}</div></Panel></div>
+  </div>;
+}
 
-const ReportsPage = () => {
-  const { data: overviewRes, isLoading: loadingOverview } = useQuery({
-    queryKey: ["reports-overview"],
-    queryFn: async () => (await api.get("/reports/overview")).data,
-  });
-  const { data: revenueRes } = useQuery({
-    queryKey: ["reports-revenue"],
-    queryFn: async () => (await api.get("/reports/revenue")).data,
-  });
-  const { data: classesRes } = useQuery({
-    queryKey: ["reports-classes"],
-    queryFn: async () => (await api.get("/reports/classes")).data,
-  });
-  const { data: instructorsRes } = useQuery({
-    queryKey: ["reports-instructors"],
-    queryFn: async () => (await api.get("/reports/instructors")).data,
-  });
-  const { data: retentionRes } = useQuery({
-    queryKey: ["reports-retention"],
-    queryFn: async () => (await api.get("/reports/retention")).data,
-  });
+function RevenueView({ data }: { data: any }) {
+  return <div className="space-y-5"><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><ReportKpiCard label="Ingresos totales" value={data.total} kind="money" tone="primary" /><ReportKpiCard label="Transacciones" value={data.transactions} /><ReportKpiCard label="Ticket promedio" value={data.averageTicket} kind="money" /><ReportKpiCard label="Promedio diario" value={data.averageDaily} kind="money" /></div><div className="grid gap-5 lg:grid-cols-[1.35fr_0.65fr]"><Panel title="Tendencia diaria"><ResponsiveContainer width="100%" height={260}><AreaChart data={data.daily || []}><defs><linearGradient id="incomeFill" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor={REPORT_PALETTE.primary} stopOpacity={0.22} /><stop offset="95%" stopColor={REPORT_PALETTE.primary} stopOpacity={0} /></linearGradient></defs><CartesianGrid strokeDasharray="3 3" stroke="#3B0E1A12" /><XAxis dataKey="date" tickFormatter={(v) => String(v).slice(5)} fontSize={11} /><YAxis fontSize={11} tickFormatter={(v) => `$${v}`} /><Tooltip formatter={(v: number) => formatMXN(v)} /><Area type="monotone" dataKey="amount" name="Ingresos" stroke={REPORT_PALETTE.primary} fill="url(#incomeFill)" /></AreaChart></ResponsiveContainer></Panel><Panel title="Por canal"><ResponsiveContainer width="100%" height={260}><PieChart><Pie data={data.byChannel || []} dataKey="amount" nameKey="name" innerRadius={55} outerRadius={88} paddingAngle={4}>{(data.byChannel || []).map((_: any, index: number) => <Cell key={index} fill={[REPORT_PALETTE.primary, REPORT_PALETTE.secondary, REPORT_PALETTE.alert][index % 3]} />)}</Pie><Tooltip formatter={(v: number) => formatMXN(v)} /></PieChart></ResponsiveContainer><div className="space-y-1">{(data.byChannel || []).map((row: any) => <div key={row.name} className="flex justify-between text-xs"><span>{row.name}</span><strong>{formatMXN(row.amount)}</strong></div>)}</div></Panel></div><Panel title="Economía por disciplina" subtitle="Estimación distribuida según asistencias del periodo"><div className="overflow-x-auto"><table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-[#3B0E1A]/12 text-left text-[10px] uppercase tracking-wider text-[#260910]/55"><th className="py-2">Disciplina</th><th className="py-2 text-right">Clases</th><th className="py-2 text-right">Ocupación</th><th className="py-2 text-right">Ingreso estimado</th><th className="py-2 text-right">Ingreso / clase</th></tr></thead><tbody>{(data.classEconomics || []).map((row: any) => <tr key={row.key} className="border-b border-[#3B0E1A]/8 last:border-0"><td className="py-3 font-semibold">{row.key}</td><td className="py-3 text-right tabular-nums">{row.classes}</td><td className="py-3 text-right"><OccupancyBadge rate={row.occupancyRate} /></td><td className="py-3 text-right font-semibold tabular-nums">{formatMXN(row.estimatedRevenue)}</td><td className="py-3 text-right tabular-nums">{formatMXN(row.revenuePerClass)}</td></tr>)}</tbody></table>{!data.classEconomics?.length && <Empty />}</div></Panel><div className="grid gap-5 lg:grid-cols-2"><Panel title="Métodos de pago"><div className="space-y-2">{(data.byPayment || []).map((row: any) => <div key={row.name} className="flex justify-between rounded-lg bg-[#FCF8F7] px-3 py-2 text-sm"><span>{row.name === "card" ? "Tarjeta" : row.name === "transfer" ? "Transferencia" : row.name}</span><strong>{formatMXN(row.amount)}</strong></div>)}</div></Panel><Panel title="Oportunidad en sala"><p className="text-3xl font-bold tabular-nums text-[#B85C43]">{formatMXN(data.roomOpportunity)}</p><p className="mt-1 text-xs text-[#260910]/60">Potencial estimado de lugares no vendidos. Impacto de no-shows: {formatMXN(data.noShowImpact)}.</p></Panel></div></div>;
+}
 
-  // ── Filtro por rango de fechas + detalle de movimientos ──
-  const [rangeStart, setRangeStart] = useState(monthStartStr());
-  const [rangeEnd, setRangeEnd] = useState(todayStr());
-  const validRange = !!rangeStart && !!rangeEnd && rangeStart <= rangeEnd;
-  const { data: detailRes, isFetching: loadingDetail } = useQuery({
-    queryKey: ["reports-orders", rangeStart, rangeEnd],
-    queryFn: async () =>
-      (await api.get(`/reports/orders?start=${rangeStart}&end=${rangeEnd}`)).data,
-    enabled: validRange,
-  });
-  const detail = (detailRes?.data ?? detailRes ?? {}) as {
-    movements?: any[]; orders?: any[]; total?: number; count?: number;
-  };
-  const detailMovements = safeArray<any>(detail.movements ?? detail.orders);
-  const paymentLabel = (method: string, source: string) =>
-    method === "card"
-      ? source === "order" ? "Tarjeta (en línea)" : "Tarjeta (en estudio)"
-      : method === "cash" ? "Efectivo"
-      : method === "transfer" ? "Transferencia" : (method || "—");
-  const sourceLabel = (source: string) =>
-    source === "order" ? "Compra en app"
-      : source === "walkin" ? "Venta en estudio"
-      : source === "membership" ? "Membresía asignada" : "Movimiento";
-  const fmtDateTime = (raw: any) => {
-    const d = new Date(raw);
-    return Number.isNaN(d.getTime())
-      ? "—"
-      : d.toLocaleString("es-MX", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
-  };
+function ClassesView({ data }: { data: any }) {
+  const [search, setSearch] = useState(""); const [filter, setFilter] = useState("all");
+  const sessions = (data.sessions || []).filter((row: any) => `${row.classTypeName} ${row.instructorName}`.toLowerCase().includes(search.toLowerCase())).filter((row: any) => filter === "all" || filter === "full" && row.occupancyRate >= 90 || filter === "low" && row.occupancyRate < 50 || filter === "wait" && row.waitlist > 0 || filter === "noshow" && row.noShows > 0);
+  const heat = data.heatmap || [];
+  return <div className="space-y-5"><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5"><ReportKpiCard label="Ocupación" value={data.summary?.occupancyRate} kind="percent" /><ReportKpiCard label="Check-in real" value={data.summary?.checkinRate} kind="percent" tone="positive" /><ReportKpiCard label="Impartidas" value={data.summary?.classesDone} /><ReportKpiCard label="Llenas / bajas" value={`${data.summary?.fullClasses || 0} / ${data.summary?.lowOccupancyClasses || 0}`} /><ReportKpiCard label="No-shows · espera" value={`${data.summary?.noShows || 0} · ${data.summary?.waitlist || 0}`} tone="alert" /></div><Panel title="Mapa de calor día × horario" subtitle="Ocupación por sesión; lunes es el día 1"><div className="grid grid-cols-[72px_repeat(7,minmax(42px,1fr))] gap-1 text-center text-[10px]"><div />{["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((day) => <div key={day} className="py-1 font-semibold text-[#260910]/55">{day}</div>)}{[...new Set(heat.map((cell: any) => cell.time))].sort().map((time) => <div key={time} className="contents"><div className="py-2 text-right font-semibold text-[#260910]/55">{time}</div>{[1, 2, 3, 4, 5, 6, 7].map((day) => { const cell = heat.find((item: any) => item.time === time && item.day === day); const alpha = cell ? Math.min(0.9, 0.12 + cell.rate / 120) : 0.04; return <div key={`${day}-${time}`} title={cell ? `${cell.booked}/${cell.capacity} reservadas · ${cell.rate}%` : "Sin clase"} className="flex min-h-9 items-center justify-center rounded-md border border-[#3B0E1A]/8 font-semibold" style={{ background: `rgba(59,14,26,${alpha})`, color: cell && cell.rate > 65 ? "#fff" : REPORT_PALETTE.ink }}>{cell ? `${Math.round(cell.rate)}%` : "—"}</div>; })}</div>)}</div>{!heat.length && <Empty text="No hay sesiones en este rango." />}</Panel><div className="grid gap-5 lg:grid-cols-2"><Panel title="Todos los horarios"><div className="space-y-2">{(data.byTime || []).map((row: any) => <div key={row.key} className="flex items-center justify-between gap-3 rounded-lg bg-[#FCF8F7] px-3 py-2"><span className="font-semibold">{row.key}</span><span className="text-xs text-[#260910]/60">{row.classes} clases · {row.waitlist ? `+${row.waitlist} espera` : "sin espera"}</span><OccupancyBadge rate={row.occupancyRate} /></div>)}{!data.byTime?.length && <Empty />}</div></Panel><Panel title="Sesiones más demandadas" subtitle="Alertas de capacidad"><div className="space-y-2">{(data.topClasses || []).slice(0, 5).map((row: any) => <div key={row.id} className="flex items-center justify-between gap-3 border-b border-[#3B0E1A]/8 pb-2 last:border-0"><div><p className="text-sm font-semibold">{row.classTypeName}</p><p className="text-[11px] text-[#260910]/55">{dateLabel(row.date)} · {timeLabel(row.startTime)} · {row.instructorName || "Sin instructora"}</p></div><OccupancyBadge rate={row.occupancyRate} /></div>)}{!data.topClasses?.length && <Empty />}</div></Panel></div><Panel title="Auditoría sesión por sesión"><div className="mb-3 flex flex-wrap gap-2"><div className="relative flex-1"><Search size={14} className="absolute left-3 top-2.5 text-[#260910]/45" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar clase o instructora" className="w-full rounded-lg border border-[#3B0E1A]/15 bg-[#FCF8F7] py-2 pl-9 pr-3 text-xs" /></div>{[["all", "Todas"], ["full", "Llenas"], ["low", "Bajas"], ["wait", "Con espera"], ["noshow", "Con no-shows"]].map(([value, label]) => <button key={value} type="button" onClick={() => setFilter(value)} className={`rounded-full px-3 py-2 text-[11px] font-semibold ${filter === value ? "bg-[#3B0E1A] text-white" : "bg-[#3B0E1A]/[0.06] text-[#3B0E1A]"}`}>{label}</button>)}</div><div className="overflow-x-auto"><table className="w-full min-w-[760px] text-xs"><thead><tr className="border-b border-[#3B0E1A]/12 text-left uppercase tracking-wider text-[#260910]/50"><th className="py-2">Fecha</th><th>Clase</th><th>Instructora</th><th>Reservas</th><th>Check-in</th><th>No-shows</th><th>Ocupación</th></tr></thead><tbody>{sessions.map((row: any) => <tr key={row.id} className="border-b border-[#3B0E1A]/8 last:border-0"><td className="py-2.5">{dateLabel(row.date)} · {timeLabel(row.startTime)}</td><td className="font-semibold">{row.classTypeName || "—"}</td><td>{row.instructorName || "—"}</td><td className="tabular-nums">{row.booked}/{row.capacity}</td><td className="tabular-nums">{row.attended}</td><td className="tabular-nums text-[#B85C43]">{row.noShows}</td><td><OccupancyBadge rate={row.occupancyRate} /></td></tr>)}</tbody></table>{!sessions.length && <Empty />}</div></Panel></div>;
+}
 
-  const overview = (overviewRes?.data ?? overviewRes ?? {}) as Partial<OverviewData>;
-  const retention = (retentionRes?.data ?? retentionRes ?? {}) as Partial<RetentionData>;
+function RetentionView({ data }: { data: any }) {
+  return <div className="space-y-5"><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><ReportKpiCard label="Renovación 90d" value={data.renewalRate90d} kind="percent" tone="positive" /><ReportKpiCard label="Miembros activos" value={data.activeMembers} /><ReportKpiCard label="Nuevos" value={data.newMembers} /><ReportKpiCard label="Por vencer" value={`${data.expiring7 || 0} / ${data.expiring15 || 0}`} hint="7 días / 15 días" tone="alert" /></div><div className="grid gap-5 lg:grid-cols-[1.3fr_0.7fr]"><Panel title="Evolución semanal"><ResponsiveContainer width="100%" height={260}><LineChart data={data.weeklyTrend || []}><CartesianGrid strokeDasharray="3 3" stroke="#3B0E1A12" /><XAxis dataKey="week" tickFormatter={(v) => String(v).slice(5)} fontSize={11} /><YAxis fontSize={11} /><Tooltip /><Line type="monotone" dataKey="attended" name="Asistieron" stroke={REPORT_PALETTE.secondary} strokeWidth={2} /><Line type="monotone" dataKey="noShows" name="No-shows" stroke={REPORT_PALETTE.alert} strokeWidth={2} /><Line type="monotone" dataKey="cancelled" name="Canceladas" stroke={REPORT_PALETTE.primary} strokeWidth={2} /></LineChart></ResponsiveContainer></Panel><Panel title="Ausentismo por disciplina"><div className="space-y-2">{(data.incidentsByClassType || []).map((row: any) => <div key={row.key} className="flex justify-between text-sm"><span>{row.key}</span><strong className="text-[#B85C43]">{row.noShows} no-shows</strong></div>)}{!data.incidentsByClassType?.length && <Empty />}</div></Panel></div><Panel title="Miembros en riesgo" subtitle="Membresías por vencer y señales de ausentismo"><div className="overflow-x-auto"><table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-[#3B0E1A]/12 text-left text-[10px] uppercase tracking-wider text-[#260910]/55"><th className="py-2">Clienta</th><th>Vence</th><th>No-shows 90d</th><th>Seguimiento</th></tr></thead><tbody>{(data.atRisk || []).map((row: any) => <tr key={`${row.id}-${row.endDate}`} className="border-b border-[#3B0E1A]/8 last:border-0"><td className="py-3"><p className="font-semibold">{row.displayName}</p><p className="text-[11px] text-[#260910]/55">{row.email}</p></td><td>{dateLabel(row.endDate)}</td><td className="text-[#B85C43]">{row.noShows || 0}</td><td><a href={`https://wa.me/${String(row.phone || "").replace(/\D/g, "")}?text=${encodeURIComponent(`Hola ${row.displayName || ""}, vimos que tu membresía está por vencer. ¿Te ayudamos a reservar tus próximas clases?`)}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 rounded-full bg-[#25D366]/10 px-3 py-1.5 text-xs font-semibold text-[#15803D]"><Phone size={13} /> WhatsApp</a></td></tr>)}</tbody></table>{!data.atRisk?.length && <Empty text="No hay miembros en riesgo en este periodo." />}</div></Panel></div>;
+}
 
-  const revenueRowsRaw = safeArray<RevenueRow>(revenueRes?.data ?? revenueRes);
-  const revenueRows = revenueRowsRaw.map((r) => ({
-    monthStart: r.month,
-    label: fmtMonthLong(r.month),
-    short: fmtMonthShort(r.month),
-    amount: n(r.amount),
-    count: n(r.count),
-  }));
-  const totalRevenue = revenueRows.reduce((s, x) => s + x.amount, 0);
-  const totalOrders = revenueRows.reduce((s, x) => s + x.count, 0);
-  const maxAmount = Math.max(0, ...revenueRows.map((x) => x.amount));
-  const activeMonths = revenueRows.filter((x) => x.amount > 0 || x.count > 0);
-  const idleMonths = revenueRows.length - activeMonths.length;
+function InstructorsView({ data, detail, instructorId }: { data: any; detail: any; instructorId?: string }) {
+  if (instructorId) return <Panel title="Historial de clases" subtitle="Últimas 50 sesiones de la instructora"><div className="mb-4 flex flex-wrap gap-2">{(detail?.byType || []).map((row: any) => <span key={row.key} className="rounded-full bg-[#FFE4EE] px-3 py-1.5 text-xs font-semibold text-[#3B0E1A]">{row.key}: {formatPercent(row.occupancyRate)}</span>)}</div><div className="overflow-x-auto"><table className="w-full min-w-[650px] text-sm"><thead><tr className="border-b border-[#3B0E1A]/12 text-left text-[10px] uppercase tracking-wider text-[#260910]/55"><th className="py-2">Fecha</th><th>Clase</th><th>Reservas</th><th>Check-in</th><th>Ocupación</th></tr></thead><tbody>{(detail?.sessions || []).map((row: any) => <tr key={row.id} className="border-b border-[#3B0E1A]/8"><td className="py-3">{dateLabel(row.date)} · {timeLabel(row.startTime)}</td><td className="font-semibold">{row.classTypeName}</td><td>{row.booked}/{row.capacity}</td><td>{row.attended}</td><td><OccupancyBadge rate={row.occupancyRate} /></td></tr>)}</tbody></table>{!detail?.sessions?.length && <Empty />}</div><Link to="/admin/reports/instructors" className="mt-4 inline-flex items-center gap-1 text-xs font-semibold text-[#3B0E1A]">Volver a instructoras <ArrowRight size={13} /></Link></Panel>;
+  return <div className="space-y-5"><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><ReportKpiCard label="Instructoras activas" value={data.summary?.activeInstructors} /><ReportKpiCard label="Ocupación promedio" value={data.summary?.averageOccupancy} kind="percent" tone="positive" /><ReportKpiCard label="Rating promedio" value={data.summary?.averageRating} hint="Reseñas aprobadas" /><ReportKpiCard label="Nómina estimada" value={data.summary?.estimatedPayroll} kind="money" tone="primary" /></div><Panel title="Desempeño por instructora"><div className="grid gap-3 md:grid-cols-2">{(data.rows || []).map((row: any) => <Link key={row.id} to={`/admin/reports/instructors/${row.id}`} className="rounded-2xl border border-[#3B0E1A]/10 bg-[#FCF8F7] p-4 transition-colors hover:border-[#3B0E1A]/30"><div className="flex items-start justify-between gap-3"><div><p className="font-semibold text-[#1A060B]">{row.name}</p><p className="mt-1 text-xs text-[#260910]/55">{row.disciplines?.join(" · ") || "Sin disciplina"}</p></div><ArrowRight size={15} className="text-[#3B0E1A]" /></div><div className="mt-4 grid grid-cols-3 gap-2 text-center"><div><p className="text-lg font-bold tabular-nums">{row.classesDone}</p><p className="text-[10px] text-[#260910]/55">clases</p></div><div><p className="text-lg font-bold tabular-nums">{formatPercent(row.occupancyRate)}</p><p className="text-[10px] text-[#260910]/55">ocupación</p></div><div><p className="text-lg font-bold tabular-nums">{row.rating || "—"}</p><p className="text-[10px] text-[#260910]/55">rating</p></div></div><div className="mt-3 h-2 overflow-hidden rounded-full bg-[#3B0E1A]/10"><div className="h-full rounded-full bg-[#7A8B67]" style={{ width: `${Math.min(100, row.occupancyRate || 0)}%` }} /></div></Link>)}{!data.rows?.length && <Empty />}</div></Panel></div>;
+}
 
-  const current = revenueRows[revenueRows.length - 1];
-  const previous = revenueRows.length >= 2 ? revenueRows[revenueRows.length - 2] : undefined;
-  const delta =
-    previous && previous.amount > 0
-      ? ((current.amount - previous.amount) / previous.amount) * 100
-      : null;
+function ExpensesView({ data, end }: { data: any; end: string }) {
+  const { toast } = useToast(); const qc = useQueryClient(); const [open, setOpen] = useState(false); const [form, setForm] = useState({ date: end, description: "", category: "Operación", amount: "", status: "pagado", notes: "" });
+  const mutation = useMutation({ mutationFn: () => api.post("/reports/expenses", { ...form, amount: Number(form.amount) }), onSuccess: () => { qc.invalidateQueries({ queryKey: ["report", "egresos"] }); setOpen(false); setForm({ date: end, description: "", category: "Operación", amount: "", status: "pagado", notes: "" }); toast({ title: "Egreso registrado" }); }, onError: (error: any) => toast({ title: "No se pudo guardar", description: error?.response?.data?.message, variant: "destructive" }) });
+  return <div className="space-y-5"><div className="flex justify-end"><button type="button" onClick={() => setOpen(!open)} className="inline-flex items-center gap-2 rounded-full bg-[#3B0E1A] px-4 py-2 text-xs font-semibold text-white"><Plus size={14} /> Nuevo egreso</button></div>{open && <Panel title="Registrar egreso"><form onSubmit={(event) => { event.preventDefault(); mutation.mutate(); }} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><label className="text-xs font-medium">Fecha<input required type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} className="mt-1 block w-full rounded-lg border border-[#3B0E1A]/15 p-2" /></label><label className="text-xs font-medium">Descripción<input required value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className="mt-1 block w-full rounded-lg border border-[#3B0E1A]/15 p-2" /></label><label className="text-xs font-medium">Categoría<input value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="mt-1 block w-full rounded-lg border border-[#3B0E1A]/15 p-2" /></label><label className="text-xs font-medium">Monto<input required min="0" step="0.01" type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} className="mt-1 block w-full rounded-lg border border-[#3B0E1A]/15 p-2" /></label><div className="sm:col-span-2 lg:col-span-4 flex justify-end"><button disabled={mutation.isPending} className="rounded-full bg-[#3B0E1A] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">{mutation.isPending ? "Guardando…" : "Guardar egreso"}</button></div></form></Panel>}<div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><ReportKpiCard label="Egresos pagados" value={data.total} kind="money" tone="alert" /><ReportKpiCard label="Pendientes" value={data.pending} kind="money" /><ReportKpiCard label="Movimientos" value={data.count} /></div><Panel title="Egresos por categoría"><div className="grid gap-5 lg:grid-cols-[1fr_1fr]"><div className="space-y-2">{(data.categories || []).map((row: any) => <div key={row.name} className="flex items-center justify-between rounded-lg bg-[#FCF8F7] px-3 py-2 text-sm"><span>{row.name}</span><strong>{formatMXN(row.amount)}</strong></div>)}{!data.categories?.length && <Empty />}</div><div className="overflow-x-auto"><table className="w-full min-w-[540px] text-sm"><thead><tr className="border-b border-[#3B0E1A]/12 text-left text-[10px] uppercase tracking-wider text-[#260910]/55"><th className="py-2">Fecha</th><th>Descripción</th><th>Categoría</th><th>Estado</th><th className="text-right">Monto</th></tr></thead><tbody>{(data.rows || []).map((row: any) => <tr key={row.id} className="border-b border-[#3B0E1A]/8"><td className="py-3">{dateLabel(row.expenseDate)}</td><td>{row.description}</td><td>{row.category}</td><td>{row.status}</td><td className="text-right font-semibold">{formatMXN(row.amount)}</td></tr>)}</tbody></table></div></div></Panel></div>;
+}
 
-  const classRows = safeArray<ClassRow>(classesRes?.data ?? classesRes);
-  const instructorRows = safeArray<InstructorRow>(instructorsRes?.data ?? instructorsRes);
-
-  const currentMonthLabel = current ? current.label : fmtMonthLong(studioNow());
-  const previousShort = previous ? previous.short : "—";
-
-  /* ───── bricks ───── */
-
-  const DeltaBadge = ({ pct }: { pct: number | null }) => {
-    if (pct == null) {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-[#3B0E1A]/10 px-2.5 py-1 text-[11px] font-medium text-[#260910]">
-          <Minus size={11} /> sin comparación
-        </span>
-      );
-    }
-    const up = pct >= 0;
-    return (
-      <span
-        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold tabular-nums ${
-          up ? "bg-emerald-50 text-emerald-800" : "bg-amber-50 text-amber-800"
-        }`}
-      >
-        {up ? <TrendingUp size={11} /> : <TrendingDown size={11} />}
-        {up ? "+" : ""}
-        {pct.toFixed(1)}% vs {previousShort}
-      </span>
-    );
-  };
-
-  const Stat = ({
-    label,
-    value,
-    hint,
-    accent = "#3B0E1A",
-  }: {
-    label: string;
-    value: React.ReactNode;
-    hint?: string;
-    accent?: string;
-  }) => (
-    <div className="flex flex-col gap-1 py-3 px-4 rounded-xl bg-[#FCF8F7] border border-[#3B0E1A]/12">
-      <div className="flex items-center gap-2 text-[10px] tracking-[0.18em] uppercase font-semibold text-[#260910]/65">
-        <span className="h-[3px] w-3 rounded-full" style={{ background: accent }} />
-        {label}
-      </div>
-      {loadingOverview ? (
-        <Skeleton className="h-6 w-20 mt-1" />
-      ) : (
-        <div className="text-[1.35rem] leading-tight font-bold text-[#1A060B] tabular-nums">{value}</div>
-      )}
-      {hint && <div className="text-[11px] text-[#260910]/70 leading-snug">{hint}</div>}
-    </div>
-  );
-
-  return (
-    <AuthGuard>
-      <AdminLayout>
-        <div className="admin-page max-w-6xl space-y-8">
-          {/* ── HEADER ── */}
-          <header className="flex flex-col gap-1">
-            <h1 className="font-bebas text-3xl tracking-tight text-[#1A060B]">Reportes</h1>
-            <p className="text-[12px] text-[#260910]/70">
-              Periodo en curso:{" "}
-              <span className="font-semibold text-[#260910] capitalize">{currentMonthLabel}</span>
-              {" · "}ventana histórica de 12 meses
-            </p>
-          </header>
-
-          {/* ── INGRESOS DEL MES — destacado ── */}
-          <Card className="border-t-2 overflow-hidden" style={{ borderTopColor: "#3B0E1A" }}>
-            <CardHeader className="pb-2">
-              <CardTitle className="font-alilato text-sm font-semibold text-[#260910]/70 uppercase tracking-[0.14em]">
-                Ingresos del mes
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="pt-1">
-              {loadingOverview ? (
-                <Skeleton className="h-10 w-48" />
-              ) : (
-                <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
-                  <div className="font-bebas text-[3.2rem] leading-none text-[#1A060B] tabular-nums">
-                    {money(n(overview.monthlyRevenue))}
-                  </div>
-                  <DeltaBadge pct={delta} />
-                </div>
-              )}
-
-              <div className="mt-5 grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <Stat
-                  label="Reservas"
-                  accent="#9C8A8B"
-                  value={n(overview.monthlyBookings)}
-                  hint={
-                    n(overview.monthlyBookings) > 0
-                      ? `${n(overview.monthlyAttended)} asistidas · ${n(overview.monthlyNoShows)} no-show`
-                      : "Sin reservas activas en clases de este mes"
-                  }
-                />
-                <Stat
-                  label="Ocupación"
-                  accent="#260910"
-                  value={
-                    overview.classOccupancyRate == null
-                      ? "—"
-                      : `${overview.classOccupancyRate}%`
-                  }
-                  hint={
-                    overview.classOccupancyRate == null
-                      ? "Aún no hay clases impartidas"
-                      : `Asistidas / reservadas en ${n(overview.classesBookedPast)} clases ya dadas`
-                  }
-                />
-                <Stat
-                  label="Nuevas alumnas"
-                  accent="#9C8A8B"
-                  value={n(overview.newMembersThisMonth)}
-                  hint={`Total clientas: ${n(retention.total)}`}
-                />
-                <Stat
-                  label="Clases próximas"
-                  accent="#C9A5A8"
-                  value={n(overview.upcomingClasses)}
-                  hint="Programadas a partir de hoy"
-                />
-              </div>
-
-              {/* línea densa de secundarios */}
-              <dl className="mt-5 flex flex-wrap items-center gap-x-6 gap-y-1 text-[12px] text-[#260910]/85">
-                <div className="flex items-center gap-1.5">
-                  <dt className="uppercase tracking-[0.14em] text-[10px] text-[#260910]/55">Alumnas activas</dt>
-                  <dd className="font-semibold tabular-nums text-[#1A060B]">{n(overview.activeMembers)}</dd>
-                </div>
-                <span className="h-3 w-px bg-[#3B0E1A]/15" />
-                <div className="flex items-center gap-1.5">
-                  <dt className="uppercase tracking-[0.14em] text-[10px] text-[#260910]/55">Reseñas</dt>
-                  <dd className="font-semibold tabular-nums text-[#1A060B]">{n(overview.reviewsTotal)}</dd>
-                  {n(overview.reviewsPending) > 0 && (
-                    <span className="text-[10px] text-amber-700 font-medium">
-                      ({n(overview.reviewsPending)} pendientes)
-                    </span>
-                  )}
-                </div>
-                <span className="h-3 w-px bg-[#3B0E1A]/15" />
-                <div className="flex items-center gap-1.5">
-                  <dt className="uppercase tracking-[0.14em] text-[10px] text-[#260910]/55">Calificación general</dt>
-                  <dd className="font-semibold tabular-nums text-[#1A060B]">
-                    {overview.reviewsAverage ? `${overview.reviewsAverage} ★` : "—"}
-                  </dd>
-                </div>
-                {n(overview.reviewsThisMonth) > 0 && (
-                  <>
-                    <span className="h-3 w-px bg-[#3B0E1A]/15" />
-                    <div className="flex items-center gap-1.5">
-                      <dt className="uppercase tracking-[0.14em] text-[10px] text-[#260910]/55">Reseñas este mes</dt>
-                      <dd className="font-semibold tabular-nums text-[#1A060B]">{n(overview.reviewsThisMonth)}</dd>
-                    </div>
-                  </>
-                )}
-              </dl>
-            </CardContent>
-          </Card>
-
-          {/* ── DETALLE POR RANGO DE FECHAS ── */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="font-alilato text-sm font-semibold text-[#260910]/70 uppercase tracking-[0.14em]">
-                Detalle por fechas
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[#260910]/70">Desde</label>
-                  <DatePicker value={rangeStart} onChange={setRangeStart} />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-[#260910]/70">Hasta</label>
-                  <DatePicker value={rangeEnd} onChange={setRangeEnd} min={rangeStart} />
-                </div>
-                <div className="ml-auto text-right">
-                  <div className="text-[10px] tracking-[0.18em] uppercase font-semibold text-[#260910]/65">
-                    Total del período
-                  </div>
-                  <div className="text-[1.35rem] leading-tight font-bold text-[#1A060B] tabular-nums">
-                    {loadingDetail
-                      ? <Loader2 size={18} className="animate-spin inline" />
-                      : money(n(detail.total))}
-                  </div>
-                  <div className="text-[11px] text-[#260910]/70">
-                    {n(detail.count)} movimiento{n(detail.count) === 1 ? "" : "s"}
-                  </div>
-                </div>
-              </div>
-
-              {!validRange && (
-                <p className="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">
-                  La fecha "Desde" no puede ser posterior a "Hasta".
-                </p>
-              )}
-
-              {validRange && (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="text-[10px] tracking-[0.14em] uppercase text-[#260910]/60 border-b border-[#3B0E1A]/15">
-                        <th className="text-left font-semibold py-2 pr-3">Fecha</th>
-                        <th className="text-left font-semibold py-2 pr-3">Cliente</th>
-                        <th className="text-left font-semibold py-2 pr-3">Plan</th>
-                        <th className="text-left font-semibold py-2 pr-3">Origen</th>
-                        <th className="text-left font-semibold py-2 pr-3">Método</th>
-                        <th className="text-right font-semibold py-2">Monto</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {loadingDetail ? (
-                        <tr><td colSpan={6} className="py-6 text-center text-[#260910]/60">
-                          <Loader2 size={16} className="animate-spin inline mr-2" />Cargando…
-                        </td></tr>
-                      ) : detailMovements.length === 0 ? (
-                        <tr><td colSpan={6} className="py-6 text-center text-[#260910]/60">
-                          No hay ingresos registrados en este período.
-                        </td></tr>
-                      ) : (
-                        detailMovements.map((o) => (
-                          <tr key={o.id} className="border-b border-[#3B0E1A]/8 last:border-0">
-                            <td className="py-2.5 pr-3 text-[#260910] whitespace-nowrap">{fmtDateTime(o.created_at)}</td>
-                            <td className="py-2.5 pr-3">
-                              <div className="font-medium text-[#1A060B]">{o.client_name || "—"}</div>
-                              <div className="text-[11px] text-[#260910]/60">{o.client_email}</div>
-                            </td>
-                            <td className="py-2.5 pr-3 text-[#260910]">{o.plan_name || "—"}</td>
-                            <td className="py-2.5 pr-3 text-[#260910]">
-                              <span className="inline-flex whitespace-nowrap rounded-full bg-[#3B0E1A]/8 px-2 py-1 text-[10px] font-semibold text-[#3B0E1A]">
-                                {sourceLabel(o.source)}
-                              </span>
-                            </td>
-                            <td className="py-2.5 pr-3 text-[#260910]">{paymentLabel(o.payment_method, o.source)}</td>
-                            <td className="py-2.5 text-right font-semibold text-[#1A060B] tabular-nums">{money(n(o.total_amount))}</td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* ── INGRESOS POR MES — tabla con barras inline ── */}
-          <Card>
-            <CardHeader className="pb-3 flex flex-row items-end justify-between gap-4">
-              <div>
-                <CardTitle className="font-alilato text-sm font-semibold text-[#260910]/70 uppercase tracking-[0.14em]">
-                  Ingresos por mes
-                </CardTitle>
-                <p className="text-[11px] text-[#260910]/55 mt-0.5">
-                  Últimos 12 meses, solo meses con movimiento
-                </p>
-              </div>
-              <div className="flex items-center gap-5 text-right">
-                <div>
-                  <p className="text-[10px] uppercase tracking-[0.18em] text-[#260910]/55 font-semibold">Total 12m</p>
-                  <p className="font-bebas text-2xl text-[#1A060B] tabular-nums leading-none mt-0.5">
-                    {money(totalRevenue)}
-                  </p>
-                </div>
-                <div className="border-l border-[#3B0E1A]/15 pl-5">
-                  <p className="text-[10px] uppercase tracking-[0.18em] text-[#260910]/55 font-semibold">Movimientos</p>
-                  <p className="font-bebas text-2xl text-[#1A060B] tabular-nums leading-none mt-0.5">{totalOrders}</p>
-                </div>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {activeMonths.length === 0 ? (
-                <p className="text-sm text-[#260910]/70 py-8 text-center italic">
-                  Aún no hay ingresos registrados en los últimos 12 meses.
-                </p>
-              ) : (
-                <>
-                  <ul className="divide-y divide-[#3B0E1A]/10">
-                    {[...activeMonths].reverse().map((row) => {
-                      const pct = maxAmount > 0 ? (row.amount / maxAmount) * 100 : 0;
-                      const isCurrent = current && row.monthStart === current.monthStart;
-                      return (
-                        <li key={row.monthStart} className="py-3 flex items-center gap-4">
-                          <div className="w-32 shrink-0">
-                            <p className="text-[13px] font-medium text-[#1A060B] capitalize leading-tight">
-                              {row.label}
-                            </p>
-                            {isCurrent && (
-                              <p className="text-[10px] uppercase tracking-[0.16em] text-[#3B0E1A] font-semibold">
-                                en curso
-                              </p>
-                            )}
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <div className="h-2 rounded-full bg-[#3B0E1A]/8 overflow-hidden">
-                              <div
-                                className="h-full rounded-full transition-[width] duration-700"
-                                style={{
-                                  width: `${pct}%`,
-                                  background: isCurrent ? "#3B0E1A" : "#C9A5A8",
-                                }}
-                              />
-                            </div>
-                          </div>
-                          <div className="text-right shrink-0 tabular-nums">
-                            <p className="text-[14px] font-bold text-[#1A060B]">{money(row.amount)}</p>
-                            <p className="text-[11px] text-[#260910]/65">
-                              {row.count} movimiento{row.count !== 1 ? "s" : ""}
-                            </p>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                  {idleMonths > 0 && (
-                    <p className="mt-4 text-[11px] text-[#260910]/55 italic">
-                      Otros {idleMonths} meses sin movimientos.
-                    </p>
-                  )}
-                </>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* ── DESEMPEÑO POR CLASE ── */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="font-alilato text-sm font-semibold text-[#260910]/70 uppercase tracking-[0.14em]">
-                Desempeño por tipo de clase
-              </CardTitle>
-              <p className="text-[11px] text-[#260910]/55 mt-0.5">Datos acumulados, todas las fechas</p>
-            </CardHeader>
-            <CardContent>
-              {classRows.length === 0 ? (
-                <p className="text-sm text-[#260910]/70 py-8 text-center italic">Sin clases registradas aún.</p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-[#3B0E1A]/15 text-[10px] uppercase tracking-[0.14em] text-[#260910]/65 font-semibold">
-                        <th className="text-left py-2.5 pr-4">Clase</th>
-                        <th className="text-right py-2.5 px-3">Próximas</th>
-                        <th className="text-right py-2.5 px-3">Impartidas</th>
-                        <th className="text-right py-2.5 px-3">Reservas</th>
-                        <th className="text-right py-2.5 px-3">Asistidas</th>
-                        <th className="text-right py-2.5 px-3">% asist.</th>
-                        <th className="text-right py-2.5 pl-3">Canceladas</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {classRows.map((c) => {
-                        const rate = c.bookings > 0 ? Math.round((c.attended / c.bookings) * 100) : null;
-                        return (
-                          <tr key={c.name} className="border-b border-[#3B0E1A]/10 last:border-0">
-                            <td className="py-3 pr-4 font-medium text-[#1A060B]">{c.name}</td>
-                            <td className="text-right tabular-nums px-3 text-[#260910]">{c.classesUpcoming}</td>
-                            <td className="text-right tabular-nums px-3 text-[#260910]">{c.classesDone}</td>
-                            <td className="text-right tabular-nums px-3 font-semibold text-[#1A060B]">{c.bookings}</td>
-                            <td className="text-right tabular-nums px-3 text-[#260910]">{c.attended}</td>
-                            <td className="text-right tabular-nums px-3">
-                              {rate == null ? (
-                                <span className="text-[#260910]/45">—</span>
-                              ) : (
-                                <span
-                                  className={
-                                    rate >= 80
-                                      ? "text-emerald-700 font-semibold"
-                                      : rate >= 50
-                                        ? "text-[#3B0E1A] font-semibold"
-                                        : "text-amber-700 font-semibold"
-                                  }
-                                >
-                                  {rate}%
-                                </span>
-                              )}
-                            </td>
-                            <td className="text-right tabular-nums pl-3 text-[#260910]/70">{c.cancelled}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                  <p className="mt-3 text-[10px] uppercase tracking-[0.14em] text-[#260910]/45">
-                    Reservas excluye canceladas · % asistencia = asistidas / reservas
-                  </p>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* ── INSTRUCTORAS ── */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="font-alilato text-sm font-semibold text-[#260910]/70 uppercase tracking-[0.14em]">
-                Instructoras
-              </CardTitle>
-              <p className="text-[11px] text-[#260910]/55 mt-0.5">Solo instructoras activas</p>
-            </CardHeader>
-            <CardContent>
-              {instructorRows.length === 0 ? (
-                <p className="text-sm text-[#260910]/70 py-8 text-center italic">Sin instructoras registradas.</p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-[#3B0E1A]/15 text-[10px] uppercase tracking-[0.14em] text-[#260910]/65 font-semibold">
-                        <th className="text-left py-2.5 pr-4">Instructora</th>
-                        <th className="text-right py-2.5 px-3">Impartidas</th>
-                        <th className="text-right py-2.5 px-3">Próximas</th>
-                        <th className="text-right py-2.5 px-3">Alumnas únicas</th>
-                        <th className="text-right py-2.5 pl-3">Asistencias</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {instructorRows.map((i) => (
-                        <tr key={i.id} className="border-b border-[#3B0E1A]/10 last:border-0">
-                          <td className="py-3 pr-4 font-medium text-[#1A060B]">{i.name}</td>
-                          <td className="text-right tabular-nums px-3 font-semibold text-[#1A060B]">
-                            {i.classesDone}
-                          </td>
-                          <td className="text-right tabular-nums px-3 text-[#260910]">{i.classesUpcoming}</td>
-                          <td className="text-right tabular-nums px-3 text-[#260910]">{i.uniqueStudents}</td>
-                          <td className="text-right tabular-nums pl-3 text-[#260910]">{i.attended}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <p className="mt-3 text-[10px] uppercase tracking-[0.14em] text-[#260910]/45">
-                    Impartidas = completadas o ya pasadas · Alumnas únicas excluye reservas canceladas
-                  </p>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </div>
-      </AdminLayout>
-    </AuthGuard>
-  );
-};
-
-export default ReportsPage;
+export default function ReportsPage() {
+  const params = useParams<{ view?: string; instructorId?: string }>(); const view = params.view || "overview"; const [range, setRange] = useState({ start: monthStart(), end: todayKey() });
+  const endpoint = view === "egresos" ? "/reports/expenses" : `/reports/${view}`;
+  const { data: response, isLoading, isError } = useQuery({ queryKey: ["report", view, range.start, range.end], queryFn: async () => (await api.get(`${endpoint}?startDate=${range.start}&endDate=${range.end}`)).data });
+  const { data: detailResponse } = useQuery({ queryKey: ["report-instructor-detail", params.instructorId], queryFn: async () => (await api.get(`/reports/instructors/${params.instructorId}/classes`)).data, enabled: view === "instructors" && Boolean(params.instructorId) });
+  const data = response?.data ?? {}; const detail = detailResponse?.data ?? {};
+  const exportRows = useMemo(() => view === "classes" ? (data.sessions || []) : view === "revenue" ? (data.latest || []) : view === "egresos" ? (data.rows || []) : view === "instructors" ? (data.rows || []) : [], [data, view]);
+  const exportReport = () => exportRowsToCsv(`varre24-reporte-${view}-${range.start}-${range.end}.csv`, exportRows);
+  return <AuthGuard requiredRoles={["admin", "super_admin", "reception", "instructor"]}><AdminLayout><div className="admin-page max-w-7xl space-y-5"><ReportsHeader onExport={exportRows.length ? exportReport : undefined} /><ReportDateFilter start={range.start} end={range.end} onChange={setRange} />{isLoading ? <LoadingReport /> : isError ? <Empty text="No pudimos cargar este reporte. Intenta de nuevo." /> : view === "overview" ? <OverviewView data={data} /> : view === "revenue" ? <RevenueView data={data} /> : view === "classes" ? <ClassesView data={data} /> : view === "retention" ? <RetentionView data={data} /> : view === "instructors" ? <InstructorsView data={data} detail={detail} instructorId={params.instructorId} /> : view === "egresos" ? <ExpensesView data={data} end={range.end} /> : <Empty text="Sección de reporte no encontrada." />}</div></AdminLayout></AuthGuard>;
+}

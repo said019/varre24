@@ -1,6 +1,4 @@
 import "dotenv/config";
-import { registerPaymentNoticeRoute } from './paymentNoticeRoute.mjs';
-import { dateTimeFormatter, spanishDate } from "./lib/date-formatters.js";
 import { createAdminBillingGate, getAdminBillingStatus } from "./adminBillingLock.js";
 import express from "express";
 import cors from "cors";
@@ -516,7 +514,7 @@ const STUDIO_TIME_ZONE = "America/Mexico_City";
 // No usar toISOString() para "hoy": después de las 18:00 en CDMX ya es el día
 // siguiente en UTC y eso adelantaba altas, reportes y vigencias.
 function mexicoDateKey(value = new Date()) {
-  const parts = dateTimeFormatter("en-US", {
+  const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: STUDIO_TIME_ZONE,
     year: "numeric",
     month: "2-digit",
@@ -542,7 +540,7 @@ function formatMexicoDate(value, options = {}) {
       ? new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate(), 12))
       : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return spanishDate(date, { timeZone: STUDIO_TIME_ZONE, ...options });
+  return date.toLocaleDateString("es-MX", { timeZone: STUDIO_TIME_ZONE, ...options });
 }
 
 // Convierte una columna DATE de PostgreSQL a su llave civil sin permitir que
@@ -647,6 +645,25 @@ async function ensureSchema() {
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS receive_weekly_summary BOOLEAN DEFAULT false`).catch(() => { });
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT true`).catch(() => { });
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(10)`).catch(() => { });
+    // Campos opcionales usados por el panel de reportes. Se agregan de forma
+    // idempotente para que instalaciones antiguas puedan activar nómina y
+    // egresos sin una migración manual.
+    await pool.query(`ALTER TABLE instructors ADD COLUMN IF NOT EXISTS pay_rate_per_class NUMERIC(10,2)`).catch(() => { });
+    await pool.query(`ALTER TABLE instructors ADD COLUMN IF NOT EXISTS pay_rate_per_hour NUMERIC(10,2)`).catch(() => { });
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS report_expenses (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        expense_date DATE NOT NULL DEFAULT CURRENT_DATE,
+        description VARCHAR(255) NOT NULL,
+        category VARCHAR(80) NOT NULL DEFAULT 'Operación',
+        amount NUMERIC(10,2) NOT NULL CHECK (amount >= 0),
+        status VARCHAR(20) NOT NULL DEFAULT 'pagado' CHECK (status IN ('pendiente','pagado','cancelado')),
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `).catch((e) => console.error("[report_expenses table]", e.message));
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_report_expenses_date ON report_expenses(expense_date)`).catch(() => { });
     // ── Password reset tokens ───────────────────────────────────────────────
     await pool.query(`
       CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -2213,15 +2230,6 @@ function adminAuditMiddleware(req, res, next) {
 // Evita un SELECT role FROM users por cada request a /api/classes y similares.
 const ROLE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 min
 const roleCache = new Map(); // userId → { role, expiresAt }
-// La validez ya termina a los cinco minutos; liberar también las entradas
-// de usuarios que no regresan evita retener su historial en RAM indefinidamente.
-const roleCacheSweep = setInterval(() => {
-  const now = Date.now();
-  for (const [key, entry] of roleCache) {
-    if (entry.expiresAt <= now) roleCache.delete(key);
-  }
-}, 60_000);
-roleCacheSweep.unref();
 function invalidateRoleCache(userId) {
   if (userId) roleCache.delete(String(userId));
 }
@@ -3217,8 +3225,6 @@ async function authMiddleware(req, res, next) {
     return res.status(401).json({ message: "Token inválido" });
   }
 }
-
-registerPaymentNoticeRoute(app, { authMiddleware, pool });
 
 async function adminMiddleware(req, res, next) {
   authMiddleware(req, res, async () => {
@@ -9742,235 +9748,352 @@ app.get("/api/loyalty/points/:userId", adminMiddleware, async (req, res) => {
 
 // ─── Reports sub-routes ──────────────────────────────────────────────────────
 
-// Una sola fuente para todos los importes de Reportes. Además de las órdenes
-// aprobadas incluye las membresías asignadas directamente por el estudio, que
-// no tienen order_id. Mantener esta unión compartida evita que el total mensual
-// muestre ventas que después no aparecen en el detalle por fechas.
+// Todas las vistas comparten esta fuente de ingresos. Las fechas son inclusivas
+// y el límite superior siempre se expresa como `< end + 1 día`, para no perder
+// cobros realizados después de las 00:00 del último día seleccionado.
 const REPORT_INCOME_MOVEMENTS_CTE = `income_movements AS (
-  SELECT
-    ('order:' || o.id::text) AS id,
-    CASE WHEN o.user_id IS NULL THEN 'walkin' ELSE 'order' END AS source,
-    o.order_number::text AS order_number,
-    o.total_amount::numeric AS total_amount,
-    o.payment_method::text AS payment_method,
-    o.created_at AS created_at,
-    o.approved_at AS approved_at,
-    COALESCE(u.display_name, o.guest_name, 'Venta en estudio') AS client_name,
-    u.email AS client_email,
-    COALESCE(p.name, o.event_details->>'package_name', 'Clase suelta') AS plan_name
-  FROM orders o
-  LEFT JOIN users u ON u.id = o.user_id
-  LEFT JOIN plans p ON p.id = o.plan_id
-  WHERE o.status = 'approved'
-
+  SELECT ('order:' || o.id::text) AS id,
+         CASE WHEN o.user_id IS NULL THEN 'walkin' ELSE 'order' END AS source,
+         o.order_number::text AS order_number,
+         o.total_amount::numeric AS total_amount,
+         o.payment_method::text AS payment_method,
+         o.created_at, o.approved_at,
+         COALESCE(u.display_name, o.guest_name, 'Venta en estudio') AS client_name,
+         u.email AS client_email,
+         COALESCE(p.name, o.event_details->>'package_name', 'Clase suelta') AS plan_name
+    FROM orders o
+    LEFT JOIN users u ON u.id = o.user_id
+    LEFT JOIN plans p ON p.id = o.plan_id
+   WHERE o.status = 'approved'
   UNION ALL
-
-  SELECT
-    ('membership:' || m.id::text) AS id,
-    'membership' AS source,
-    NULL::text AS order_number,
-    COALESCE(NULLIF(p.discount_price, 0), p.price, 0)::numeric AS total_amount,
-    m.payment_method::text AS payment_method,
-    m.created_at AS created_at,
-    COALESCE(m.activated_at, m.created_at) AS approved_at,
-    COALESCE(u.display_name, 'Clienta') AS client_name,
-    u.email AS client_email,
-    COALESCE(m.plan_name_override, p.name, 'Membresía') AS plan_name
-  FROM memberships m
-  LEFT JOIN users u ON u.id = m.user_id
-  LEFT JOIN plans p ON p.id = m.plan_id
-  WHERE m.order_id IS NULL
+  SELECT ('membership:' || m.id::text) AS id,
+         'membership', NULL::text,
+         COALESCE(NULLIF(p.discount_price, 0), p.price, 0)::numeric,
+         m.payment_method::text, m.created_at,
+         COALESCE(m.activated_at, m.created_at),
+         COALESCE(u.display_name, 'Clienta'), u.email,
+         COALESCE(m.plan_name_override, p.name, 'Membresía')
+    FROM memberships m
+    LEFT JOIN users u ON u.id = m.user_id
+    LEFT JOIN plans p ON p.id = m.plan_id
+   WHERE m.order_id IS NULL
 )`;
 
-app.get("/api/reports/overview", adminMiddleware, async (req, res) => {
-  try {
-    const now = new Date();
-    const monthStart = mexicoMonthStartKey(now);
-    const REAL_BOOKING = "b.status IN ('confirmed','checked_in','no_show')";
-    const CLASS_DONE = "(c.status = 'completed' OR (c.status = 'scheduled' AND c.date < CURRENT_DATE))";
-    // Lugares/personas por reserva: alumna con invitada = 2, walk-in/normal = 1.
-    const SLOTS = "(CASE WHEN b.user_id IS NOT NULL AND b.guest_name IS NOT NULL AND b.guest_name <> '' THEN 2 ELSE 1 END)";
-    const [members, revenue, bookings, classes, newMembers, reviews] = await Promise.all([
-      pool.query("SELECT COUNT(*) FROM memberships WHERE status='active'"),
-      // Misma fuente que el histórico mensual y el detalle por fechas.
-      pool.query(
-        `WITH ${REPORT_INCOME_MOVEMENTS_CTE}
-         SELECT COALESCE(SUM(total_amount), 0) AS total
-           FROM income_movements
-          WHERE created_at >= $1::date`,
-        [monthStart]
-      ),
-      // reservas y asistencia de las clases programadas DENTRO del mes actual
-      pool.query(
-        // Cuenta PERSONAS (lugares), no filas: una alumna con invitada son 2.
-        `SELECT
-            COALESCE(SUM(${SLOTS}) FILTER (WHERE ${REAL_BOOKING}), 0)                          AS total,
-            COALESCE(SUM(${SLOTS}) FILTER (WHERE b.status = 'checked_in'), 0)                   AS attended,
-            COALESCE(SUM(${SLOTS}) FILTER (WHERE b.status = 'no_show'), 0)                      AS no_shows,
-            COALESCE(SUM(${SLOTS}) FILTER (WHERE b.status = 'checked_in' AND ${CLASS_DONE}), 0) AS attended_past,
-            COALESCE(SUM(${SLOTS}) FILTER (WHERE ${REAL_BOOKING} AND ${CLASS_DONE}), 0)         AS booked_past
-           FROM bookings b
-           JOIN classes c ON c.id = b.class_id
-          WHERE c.date >= $1::date AND c.date < ($1::date + INTERVAL '1 month')`,
-        [monthStart]
-      ),
-      pool.query("SELECT COUNT(*) FROM classes WHERE status='scheduled' AND date >= CURRENT_DATE"),
-      pool.query("SELECT COUNT(*) FROM users WHERE role='client' AND created_at>=$1", [monthStart]),
-      // reseñas: histórico completo (la vista no acota a un mes)
-      pool.query(
-        `SELECT COUNT(*) AS total,
-                COUNT(*) FILTER (WHERE is_approved = false) AS pending,
-                COUNT(*) FILTER (WHERE created_at >= $1)    AS this_month,
-                COALESCE(AVG(rating), 0) AS average
-           FROM reviews`,
-        [monthStart]
-      ),
-    ]);
-    const monthlyBookings = parseInt(bookings.rows[0].total || 0);
-    const attended = parseInt(bookings.rows[0].attended || 0);
-    const noShows = parseInt(bookings.rows[0].no_shows || 0);
-    const attendedPast = parseInt(bookings.rows[0].attended_past || 0);
-    const bookedPast = parseInt(bookings.rows[0].booked_past || 0);
-    const classOccupancyRate = bookedPast > 0
-      ? Number(((attendedPast / bookedPast) * 100).toFixed(1))
-      : null; // null = aún no hay clases impartidas este mes
+const reportDateRe = /^\d{4}-\d{2}-\d{2}$/;
+const reportDateKey = (date) => date.toISOString().slice(0, 10);
+const reportDateObject = (value) => new Date(`${value}T12:00:00Z`);
 
-    return res.json({
-      data: {
-        activeMembers: parseInt(members.rows[0].count),
-        monthlyRevenue: parseFloat(revenue.rows[0].total),
-        monthlyBookings,
-        monthlyAttended: attended,
-        monthlyNoShows: noShows,
-        upcomingClasses: parseInt(classes.rows[0].count),
-        classOccupancyRate,
-        classesBookedPast: bookedPast,
-        newMembersThisMonth: parseInt(newMembers.rows[0].count || 0),
-        churnRate: 0,
-        reviewsTotal: parseInt(reviews.rows[0].total || 0),
-        reviewsPending: parseInt(reviews.rows[0].pending || 0),
-        reviewsThisMonth: parseInt(reviews.rows[0].this_month || 0),
-        reviewsAverage: Number(parseFloat(reviews.rows[0].average || 0).toFixed(1)),
-      }
+function reportWindow(req) {
+  const today = studioTodayKey();
+  const defaultStart = `${today.slice(0, 8)}01`;
+  const start = reportDateRe.test(String(req.query.startDate || req.query.start || ""))
+    ? String(req.query.startDate || req.query.start) : defaultStart;
+  const end = reportDateRe.test(String(req.query.endDate || req.query.end || ""))
+    ? String(req.query.endDate || req.query.end) : today;
+  return { start, end: end < start ? start : end };
+}
+
+function previousReportWindow({ start, end }) {
+  const startDate = reportDateObject(start);
+  const endDate = reportDateObject(end);
+  const days = Math.max(1, Math.round((endDate - startDate) / 86400000) + 1);
+  const previousEnd = new Date(startDate.getTime() - 86400000);
+  const previousStart = new Date(previousEnd.getTime() - ((days - 1) * 86400000));
+  return { start: reportDateKey(previousStart), end: reportDateKey(previousEnd) };
+}
+
+async function safeReportQuery(sql, params = [], fallback = []) {
+  try { return await pool.query(sql, params); }
+  catch (err) {
+    console.warn("[reports] optional query skipped:", err.message);
+    return { rows: fallback };
+  }
+}
+
+async function reportIncomeRows(start, end) {
+  const r = await safeReportQuery(
+    `WITH ${REPORT_INCOME_MOVEMENTS_CTE}
+     SELECT * FROM income_movements
+      WHERE created_at >= $1::date AND created_at < ($2::date + INTERVAL '1 day')
+      ORDER BY created_at DESC`, [start, end]);
+  return r.rows;
+}
+
+async function reportExpenseRows(start, end) {
+  const r = await safeReportQuery(
+    `SELECT id, expense_date, description, category, amount, status, notes, created_at
+       FROM report_expenses
+      WHERE expense_date >= $1::date AND expense_date < ($2::date + INTERVAL '1 day')
+      ORDER BY expense_date DESC, created_at DESC`, [start, end]);
+  return r.rows;
+}
+
+async function reportClassSessionRows(start, end) {
+  const r = await safeReportQuery(
+    `SELECT c.id, c.date, c.start_time, c.end_time, c.status, c.max_capacity,
+            ct.name AS class_type_name, ct.color AS class_type_color,
+            i.id AS instructor_id, i.display_name AS instructor_name,
+            f.name AS facility_name,
+            COUNT(b.id) FILTER (WHERE b.status IN ('confirmed','checked_in','no_show'))::int AS booked,
+            COUNT(b.id) FILTER (WHERE b.status = 'checked_in')::int AS attended,
+            COUNT(b.id) FILTER (WHERE b.status = 'no_show')::int AS no_shows,
+            COUNT(b.id) FILTER (WHERE b.status = 'cancelled')::int AS cancelled,
+            COUNT(b.id) FILTER (WHERE b.status = 'waitlist')::int AS waitlist
+       FROM classes c
+       LEFT JOIN class_types ct ON ct.id = c.class_type_id
+       LEFT JOIN instructors i ON i.id = c.instructor_id
+       LEFT JOIN facilities f ON f.id = c.facility_id
+       LEFT JOIN bookings b ON b.class_id = c.id
+      WHERE c.date >= $1::date AND c.date < ($2::date + INTERVAL '1 day')
+      GROUP BY c.id, ct.name, ct.color, i.id, i.display_name, f.name
+      ORDER BY c.date DESC, c.start_time DESC`, [start, end]);
+  return r.rows.map((row) => ({
+    ...camelRow(row),
+    capacity: Number(row.max_capacity || 0),
+    booked: Number(row.booked || 0),
+    attended: Number(row.attended || 0),
+    noShows: Number(row.no_shows || 0),
+    cancelled: Number(row.cancelled || 0),
+    waitlist: Number(row.waitlist || 0),
+    occupancyRate: Number(row.max_capacity || 0) > 0 ? Number(((Number(row.booked || 0) / Number(row.max_capacity)) * 100).toFixed(1)) : 0,
+    checkinRate: Number(row.booked || 0) > 0 ? Number(((Number(row.attended || 0) / Number(row.booked)) * 100).toFixed(1)) : 0,
+  }));
+}
+
+function reportClassAnalytics(sessions, incomeTotal = 0) {
+  const today = studioTodayKey();
+  const isDone = (row) => row.status === "completed" || (row.status === "scheduled" && row.date < today);
+  const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
+  const totalCapacity = sum(sessions, "capacity");
+  const booked = sum(sessions, "booked");
+  const attended = sum(sessions, "attended");
+  const noShows = sum(sessions, "noShows");
+  const waitlist = sum(sessions, "waitlist");
+  const done = sessions.filter(isDone);
+  const byGroup = (keyFn) => {
+    const groups = new Map();
+    sessions.forEach((row) => {
+      const key = keyFn(row);
+      const current = groups.get(key) || { key, classes: 0, capacity: 0, booked: 0, attended: 0, noShows: 0, waitlist: 0 };
+      current.classes += 1;
+      current.capacity += row.capacity;
+      current.booked += row.booked;
+      current.attended += row.attended;
+      current.noShows += row.noShows;
+      current.waitlist += row.waitlist;
+      groups.set(key, current);
     });
-  } catch (err) { return res.status(500).json({ message: "Error interno" }); }
+    return [...groups.values()].map((row) => ({
+      ...row,
+      occupancyRate: row.capacity ? Number(((row.booked / row.capacity) * 100).toFixed(1)) : 0,
+      checkinRate: row.booked ? Number(((row.attended / row.booked) * 100).toFixed(1)) : 0,
+      effectiveFillRate: row.capacity ? Number(((row.attended / row.capacity) * 100).toFixed(1)) : 0,
+    }));
+  };
+  const byType = byGroup((row) => row.classTypeName || "Sin disciplina").sort((a, b) => b.booked - a.booked);
+  const byTime = byGroup((row) => String(row.startTime || "").slice(0, 5) || "Sin hora").sort((a, b) => a.key.localeCompare(b.key));
+  const byDay = byGroup((row) => {
+    const day = reportDateObject(row.date).getUTCDay();
+    return day === 0 ? 7 : day;
+  }).sort((a, b) => a.key - b.key).map((row) => ({ ...row, day: row.key }));
+  const heatmap = [];
+  sessions.forEach((row) => {
+    const day = reportDateObject(row.date).getUTCDay() || 7;
+    const time = String(row.startTime || "").slice(0, 5);
+    const key = `${day}-${time}`;
+    const current = heatmap.find((cell) => cell.key === key);
+    if (current) {
+      current.classes += 1; current.booked += row.booked; current.capacity += row.capacity; current.attended += row.attended; current.waitlist += row.waitlist;
+    } else heatmap.push({ key, day, time, classes: 1, booked: row.booked, capacity: row.capacity, attended: row.attended, waitlist: row.waitlist });
+  });
+  heatmap.forEach((cell) => { cell.rate = cell.capacity ? Number(((cell.booked / cell.capacity) * 100).toFixed(1)) : 0; });
+  const classesByStatus = sessions.reduce((count, row) => { count[row.status] = (count[row.status] || 0) + 1; return count; }, {});
+  return {
+    summary: {
+      totalClasses: sessions.length,
+      classesDone: done.length,
+      classesUpcoming: sessions.length - done.length,
+      capacity: totalCapacity,
+      booked,
+      attended,
+      noShows,
+      waitlist,
+      cancelled: sum(sessions, "cancelled"),
+      occupancyRate: totalCapacity ? Number(((booked / totalCapacity) * 100).toFixed(1)) : 0,
+      checkinRate: booked ? Number(((attended / booked) * 100).toFixed(1)) : 0,
+      effectiveFillRate: totalCapacity ? Number(((attended / totalCapacity) * 100).toFixed(1)) : 0,
+      fullClasses: sessions.filter((row) => row.occupancyRate >= 95).length,
+      lowOccupancyClasses: sessions.filter((row) => row.occupancyRate < 40).length,
+      revenuePerClass: done.length ? Number((incomeTotal / done.length).toFixed(2)) : 0,
+      revPas: totalCapacity ? Number((incomeTotal / totalCapacity).toFixed(2)) : 0,
+      status: classesByStatus,
+    },
+    byType, byTime, byDay, heatmap,
+    sessions,
+    topClasses: [...sessions].sort((a, b) => b.booked - a.booked || b.waitlist - a.waitlist).slice(0, 8),
+    lowClasses: [...sessions].sort((a, b) => a.occupancyRate - b.occupancyRate).slice(0, 8),
+  };
+}
+
+function reportIncomeAnalytics(rows) {
+  const total = rows.reduce((sum, row) => sum + Number(row.total_amount || 0), 0);
+  const group = (key) => [...rows.reduce((map, row) => {
+    const value = row[key] || "Sin especificar";
+    const current = map.get(value) || { name: value, amount: 0, count: 0 };
+    current.amount += Number(row.total_amount || 0); current.count += 1; map.set(value, current); return map;
+  }, new Map()).values()].sort((a, b) => b.amount - a.amount);
+  const daily = group("created_at");
+  const dailyMap = new Map();
+  rows.forEach((row) => { const day = String(row.created_at).slice(0, 10); dailyMap.set(day, (dailyMap.get(day) || 0) + Number(row.total_amount || 0)); });
+  return {
+    total, transactions: rows.length,
+    averageTicket: rows.length ? Number((total / rows.length).toFixed(2)) : 0,
+    averageDaily: dailyMap.size ? Number((total / dailyMap.size).toFixed(2)) : 0,
+    daily: [...dailyMap.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, amount]) => ({ date, amount })),
+    byChannel: group("source").map((row) => ({ ...row, name: row.name === "order" ? "Membresías web" : row.name === "walkin" ? "Venta en estudio" : "Membresías asignadas" })),
+    byPayment: group("payment_method"), byPlan: group("plan_name"),
+    latest: rows.slice(0, 15), unused: daily,
+  };
+}
+
+function reportExpenseAnalytics(rows) {
+  const paidRows = rows.filter((row) => row.status === "pagado");
+  const total = paidRows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const categories = [...paidRows.reduce((map, row) => {
+    const current = map.get(row.category) || { name: row.category, amount: 0, count: 0 };
+    current.amount += Number(row.amount || 0); current.count += 1; map.set(row.category, current); return map;
+  }, new Map()).values()].sort((a, b) => b.amount - a.amount);
+  return { total, pending: rows.filter((row) => row.status === "pendiente").reduce((sum, row) => sum + Number(row.amount || 0), 0), count: rows.length, categories, rows };
+}
+
+async function reportMembers(start, end) {
+  const [members, newMembers, expiring, renewal] = await Promise.all([
+    safeReportQuery("SELECT COUNT(*)::int AS total FROM memberships WHERE status = 'active'"),
+    safeReportQuery("SELECT COUNT(*)::int AS total FROM users WHERE role = 'client' AND created_at >= $1::date AND created_at < ($2::date + INTERVAL '1 day')", [start, end]),
+    safeReportQuery(`SELECT u.id, u.display_name, u.email, u.phone, m.end_date,
+                            COUNT(b.id) FILTER (WHERE b.status = 'no_show' AND b.created_at >= CURRENT_DATE - INTERVAL '90 days')::int AS no_shows
+                       FROM memberships m JOIN users u ON u.id = m.user_id
+                       LEFT JOIN bookings b ON b.user_id = u.id
+                      WHERE m.status = 'active' AND m.end_date IS NOT NULL
+                        AND m.end_date <= CURRENT_DATE + INTERVAL '15 days'
+                      GROUP BY u.id, m.end_date ORDER BY m.end_date ASC`),
+    safeReportQuery(`SELECT COALESCE(ROUND(100.0 * COUNT(*) FILTER (WHERE memberships_count > 1) / NULLIF(COUNT(*),0), 1), 0) AS rate
+                       FROM (SELECT user_id, COUNT(*)::int AS memberships_count
+                               FROM memberships WHERE created_at >= CURRENT_DATE - INTERVAL '90 days' GROUP BY user_id) recent`),
+  ]);
+  return { active: Number(members.rows[0]?.total || 0), newMembers: Number(newMembers.rows[0]?.total || 0), expiring: expiring.rows, renewalRate90d: Number(renewal.rows[0]?.rate || 0) };
+}
+
+app.get("/api/reports/overview", adminMiddleware, async (req, res) => {
+  const range = reportWindow(req); const previous = previousReportWindow(range);
+  try {
+    const [income, expenses, previousIncome, previousExpenses, sessions, members, reviews] = await Promise.all([
+      reportIncomeRows(range.start, range.end), reportExpenseRows(range.start, range.end),
+      reportIncomeRows(previous.start, previous.end), reportExpenseRows(previous.start, previous.end),
+      reportClassSessionRows(range.start, range.end), reportMembers(range.start, range.end),
+      safeReportQuery("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE is_approved = false)::int AS pending, COALESCE(AVG(rating),0) AS average FROM reviews"),
+    ]);
+    const incomeData = reportIncomeAnalytics(income); const expensesData = reportExpenseAnalytics(expenses);
+    const previousTotal = reportIncomeAnalytics(previousIncome).total - reportExpenseAnalytics(previousExpenses).total;
+    const classes = reportClassAnalytics(sessions, incomeData.total);
+    const sixStart = reportDateKey(new Date(reportDateObject(range.end).getTime() - (150 * 86400000)));
+    const [sixIncome, sixExpenses] = await Promise.all([reportIncomeRows(sixStart, range.end), reportExpenseRows(sixStart, range.end)]);
+    const monthly = new Map();
+    [...sixIncome.map((row) => ({ ...row, kind: "income" })), ...sixExpenses.filter((row) => row.status === "pagado").map((row) => ({ ...row, kind: "expense", total_amount: row.amount, created_at: row.expense_date }))].forEach((row) => {
+      const month = String(row.created_at).slice(0, 7); const current = monthly.get(month) || { month, income: 0, expenses: 0 };
+      current[row.kind === "income" ? "income" : "expenses"] += Number(row.total_amount || 0); monthly.set(month, current);
+    });
+    const net = incomeData.total - expensesData.total;
+    return res.json({ data: {
+      range, income: incomeData.total, expenses: expensesData.total, net, margin: incomeData.total ? Number(((net / incomeData.total) * 100).toFixed(1)) : 0,
+      previousNet: previousTotal, delta: previousTotal ? Number((((net - previousTotal) / Math.abs(previousTotal)) * 100).toFixed(1)) : null,
+      members, reviews: { total: Number(reviews.rows[0]?.total || 0), pending: Number(reviews.rows[0]?.pending || 0), average: Number(Number(reviews.rows[0]?.average || 0).toFixed(1)) },
+      classPulse: classes.summary, classTypes: classes.byType, monthlyTrend: [...monthly.values()].sort((a, b) => a.month.localeCompare(b.month)),
+    } });
+  } catch (err) { console.error("[GET /reports/overview]", err.message); return res.status(500).json({ message: "Error interno" }); }
 });
 
 app.get("/api/reports/revenue", adminMiddleware, async (req, res) => {
+  const range = reportWindow(req);
   try {
-    const r = await pool.query(
-      // El acumulado sale de la misma lista de movimientos que el detalle.
-      `WITH months AS (
-         SELECT DATE_TRUNC('month', CURRENT_DATE) - (INTERVAL '1 month' * gs.n) AS month_start
-         FROM generate_series(0, 11) AS gs(n)
-       ),
-       ${REPORT_INCOME_MOVEMENTS_CTE},
-       income_by_month AS (
-         SELECT DATE_TRUNC('month', created_at) AS month_start,
-                COALESCE(SUM(total_amount), 0) AS total,
-                COUNT(*) AS count
-           FROM income_movements
-          GROUP BY 1
-       )
-       SELECT m.month_start AS month,
-              COALESCE(i.total, 0) AS amount,
-              COALESCE(i.count, 0) AS count
-         FROM months m
-         LEFT JOIN income_by_month i ON i.month_start = m.month_start
-        ORDER BY m.month_start ASC`
-    );
-    return res.json({ data: r.rows });
-  } catch (err) { return res.status(500).json({ message: "Error interno" }); }
+    const [income, sessions] = await Promise.all([reportIncomeRows(range.start, range.end), reportClassSessionRows(range.start, range.end)]);
+    const data = reportIncomeAnalytics(income); const classes = reportClassAnalytics(sessions, data.total);
+    const attended = classes.summary.attended; const booked = classes.summary.booked;
+    const classEconomics = classes.byType.map((row) => ({ ...row, estimatedRevenue: attended ? Number((data.total * (row.attended / attended)).toFixed(2)) : 0, revenuePerClass: row.classes ? Number((data.total * (row.attended / Math.max(attended, 1)) / row.classes).toFixed(2)) : 0 }));
+    return res.json({ data: { range, ...data, classEconomics, roomOpportunity: Math.max(0, classes.summary.capacity - booked) * (booked ? data.total / booked : 0), noShowImpact: booked ? classes.summary.noShows * (data.total / booked) : 0 } });
+  } catch (err) { console.error("[GET /reports/revenue]", err.message); return res.status(500).json({ message: "Error interno" }); }
 });
 
-// Detalle de ingresos en un rango de fechas. Incluye tanto órdenes aprobadas
-// como ventas de membresía registradas directamente por el estudio.
-// start/end son "YYYY-MM-DD" inclusivos. Devuelve la lista + total.
 app.get("/api/reports/orders", adminMiddleware, async (req, res) => {
-  try {
-    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
-    const start = dateRe.test(String(req.query.start || "")) ? req.query.start : null;
-    const end = dateRe.test(String(req.query.end || "")) ? req.query.end : null;
-    if (!start || !end) {
-      return res.status(400).json({ message: "Parámetros start y end (YYYY-MM-DD) requeridos" });
-    }
-    const r = await pool.query(
-      `WITH ${REPORT_INCOME_MOVEMENTS_CTE}
-       SELECT *
-         FROM income_movements
-        WHERE created_at >= $1::date
-          AND created_at < ($2::date + INTERVAL '1 day')
-        ORDER BY created_at DESC`,
-      [start, end]
-    );
-    const total = r.rows.reduce((s, x) => s + Number(x.total_amount || 0), 0);
-    return res.json({
-      data: {
-        movements: r.rows,
-        // Alias temporal para clientes anteriores de este endpoint.
-        orders: r.rows,
-        total,
-        count: r.rows.length,
-      }
-    });
-  } catch (err) {
-    console.error("[GET /reports/orders]", err.message);
-    return res.status(500).json({ message: "Error interno" });
-  }
+  const range = reportWindow(req);
+  const movements = await reportIncomeRows(range.start, range.end);
+  return res.json({ data: { movements, orders: movements, total: movements.reduce((sum, row) => sum + Number(row.total_amount || 0), 0), count: movements.length } });
 });
 
 app.get("/api/reports/classes", adminMiddleware, async (req, res) => {
-  try {
-    const r = await pool.query(
-      // bookings/attended/no_shows cuentan PERSONAS (alumna+invitada = 2).
-      `SELECT ct.name,
-              COUNT(DISTINCT c.id)::INT AS classes_total,
-              COUNT(DISTINCT c.id) FILTER (WHERE c.status = 'scheduled' AND c.date >= CURRENT_DATE)::INT AS classes_upcoming,
-              COUNT(DISTINCT c.id) FILTER (WHERE c.status = 'completed' OR (c.status = 'scheduled' AND c.date < CURRENT_DATE))::INT AS classes_done,
-              COALESCE(SUM(CASE WHEN b.user_id IS NOT NULL AND b.guest_name IS NOT NULL AND b.guest_name <> '' THEN 2 ELSE 1 END) FILTER (WHERE b.status IN ('confirmed','checked_in','no_show')), 0)::INT AS bookings,
-              COALESCE(SUM(CASE WHEN b.user_id IS NOT NULL AND b.guest_name IS NOT NULL AND b.guest_name <> '' THEN 2 ELSE 1 END) FILTER (WHERE b.status = 'checked_in'), 0)::INT AS attended,
-              COALESCE(SUM(CASE WHEN b.user_id IS NOT NULL AND b.guest_name IS NOT NULL AND b.guest_name <> '' THEN 2 ELSE 1 END) FILTER (WHERE b.status = 'no_show'), 0)::INT AS no_shows,
-              COUNT(b.id) FILTER (WHERE b.status = 'cancelled')::INT AS cancelled
-       FROM classes c
-       JOIN class_types ct ON c.class_type_id = ct.id
-       LEFT JOIN bookings b ON b.class_id = c.id
-       GROUP BY ct.name
-       ORDER BY bookings DESC, classes_total DESC
-       LIMIT 10`
-    );
-    return res.json({ data: camelRows(r.rows) });
-  } catch (err) { return res.status(500).json({ message: "Error interno" }); }
+  const range = reportWindow(req);
+  try { const sessions = await reportClassSessionRows(range.start, range.end); return res.json({ data: { range, ...reportClassAnalytics(sessions) } }); }
+  catch (err) { console.error("[GET /reports/classes]", err.message); return res.status(500).json({ message: "Error interno" }); }
 });
 
 app.get("/api/reports/retention", adminMiddleware, async (req, res) => {
+  const range = reportWindow(req);
   try {
-    const r = await pool.query(
-      `SELECT COUNT(*) AS total,
-              COUNT(CASE WHEN created_at >= NOW() - INTERVAL '30 days' THEN 1 END) AS new_this_month
-       FROM users WHERE role='client'`
-    );
-    return res.json({ data: camelRow(r.rows[0]) });
-  } catch (err) { return res.status(500).json({ message: "Error interno" }); }
+    const [sessions, members] = await Promise.all([reportClassSessionRows(range.start, range.end), reportMembers(range.start, range.end)]);
+    const classes = reportClassAnalytics(sessions);
+    const weekly = new Map(); sessions.forEach((row) => { const date = reportDateObject(row.date); date.setUTCDate(date.getUTCDate() - date.getUTCDay()); const key = reportDateKey(date); const current = weekly.get(key) || { week: key, attended: 0, noShows: 0, cancelled: 0 }; current.attended += row.attended; current.noShows += row.noShows; current.cancelled += row.cancelled; weekly.set(key, current); });
+    return res.json({ data: { range, renewalRate90d: members.renewalRate90d, activeMembers: members.active, newMembers: members.newMembers, expiring7: members.expiring.filter((row) => String(row.end_date).slice(0, 10) <= reportDateKey(new Date(Date.now() + 7 * 86400000))).length, expiring15: members.expiring.length, weeklyTrend: [...weekly.values()].sort((a, b) => a.week.localeCompare(b.week)), incidentsByClassType: classes.byType, incidentsByTime: classes.byTime, atRisk: members.expiring } });
+  } catch (err) { console.error("[GET /reports/retention]", err.message); return res.status(500).json({ message: "Error interno" }); }
+});
+
+async function reportInstructorRows(start, end) {
+  const [sessions, instructors, ratings] = await Promise.all([
+    reportClassSessionRows(start, end),
+    safeReportQuery("SELECT id, display_name, photo_url, phone, COALESCE(pay_rate_per_class,0) AS pay_rate_per_class FROM instructors WHERE is_active = true ORDER BY display_name"),
+    safeReportQuery(`SELECT c.instructor_id, COALESCE(AVG(r.rating),0) AS rating, COUNT(r.id)::int AS reviews
+                       FROM reviews r JOIN classes c ON c.id = r.class_id
+                      WHERE r.is_approved = true GROUP BY c.instructor_id`),
+  ]);
+  const ratingMap = new Map(ratings.rows.map((row) => [row.instructor_id, row]));
+  return instructors.rows.map((instructor) => {
+    const own = sessions.filter((row) => row.instructorId === instructor.id); const summary = reportClassAnalytics(own).summary; const rating = ratingMap.get(instructor.id);
+    return { id: instructor.id, name: instructor.display_name, photoUrl: instructor.photo_url, phone: instructor.phone, payRatePerClass: Number(instructor.pay_rate_per_class || 0), ...summary, estimatedPayroll: Number((Number(instructor.pay_rate_per_class || 0) * summary.classesDone).toFixed(2)), rating: Number(Number(rating?.rating || 0).toFixed(1)), reviewCount: Number(rating?.reviews || 0), disciplines: [...new Set(own.map((row) => row.classTypeName).filter(Boolean))] };
+  });
+}
+
+app.get("/api/reports/instructors/:id/classes", adminMiddleware, async (req, res) => {
+  const today = studioTodayKey(); const start = reportDateKey(new Date(reportDateObject(today).getTime() - (365 * 86400000)));
+  const sessions = (await reportClassSessionRows(start, today)).filter((row) => row.instructorId === req.params.id).slice(0, 50);
+  return res.json({ data: { sessions, byType: reportClassAnalytics(sessions).byType } });
 });
 
 app.get("/api/reports/instructors", adminMiddleware, async (req, res) => {
-  try {
-    const r = await pool.query(
-      `SELECT i.id,
-              i.display_name AS name,
-              COUNT(DISTINCT c.id) FILTER (WHERE c.status = 'scheduled' AND c.date >= CURRENT_DATE)::INT AS classes_upcoming,
-              COUNT(DISTINCT c.id) FILTER (WHERE c.status = 'completed' OR (c.status = 'scheduled' AND c.date < CURRENT_DATE))::INT AS classes_done,
-              COUNT(DISTINCT b.user_id) FILTER (WHERE b.status IN ('confirmed','checked_in','no_show'))::INT AS unique_students,
-              COUNT(b.id) FILTER (WHERE b.status = 'checked_in')::INT AS attended
-       FROM instructors i
-       LEFT JOIN classes c ON c.instructor_id = i.id
-       LEFT JOIN bookings b ON b.class_id = c.id
-       WHERE i.is_active = true
-       GROUP BY i.id, i.display_name
-       ORDER BY classes_done DESC, classes_upcoming DESC, i.display_name ASC`
-    );
-    return res.json({ data: camelRows(r.rows) });
-  } catch (err) { return res.status(500).json({ message: "Error interno" }); }
+  const range = reportWindow(req);
+  try { const rows = await reportInstructorRows(range.start, range.end); return res.json({ data: { range, summary: { activeInstructors: rows.length, averageOccupancy: rows.length ? Number((rows.reduce((sum, row) => sum + row.occupancyRate, 0) / rows.length).toFixed(1)) : 0, averageRating: rows.length ? Number((rows.reduce((sum, row) => sum + row.rating, 0) / rows.length).toFixed(1)) : 0, estimatedPayroll: rows.reduce((sum, row) => sum + row.estimatedPayroll, 0) }, rows } }); }
+  catch (err) { console.error("[GET /reports/instructors]", err.message); return res.status(500).json({ message: "Error interno" }); }
+});
+
+app.get("/api/reports/expenses", adminMiddleware, async (req, res) => {
+  const range = reportWindow(req); const rows = await reportExpenseRows(range.start, range.end); return res.json({ data: { range, ...reportExpenseAnalytics(rows) } });
+});
+app.get("/api/reports/egresos", adminMiddleware, async (req, res) => {
+  const range = reportWindow(req); const rows = await reportExpenseRows(range.start, range.end); return res.json({ data: { range, ...reportExpenseAnalytics(rows) } });
+});
+app.post("/api/reports/expenses", adminMiddleware, async (req, res) => {
+  const { date, expenseDate, description, category = "Operación", amount, status = "pagado", notes = "" } = req.body;
+  if (!description || !Number.isFinite(Number(amount)) || Number(amount) < 0) return res.status(400).json({ message: "Descripción y monto válido requeridos" });
+  try { const r = await pool.query(`INSERT INTO report_expenses (expense_date, description, category, amount, status, notes) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [date || expenseDate || studioTodayKey(), description.trim(), category, Number(amount), status, notes]); return res.status(201).json({ data: camelRow(r.rows[0]) }); }
+  catch (err) { return res.status(500).json({ message: "No se pudo crear el egreso" }); }
+});
+app.put("/api/reports/expenses/:id", adminMiddleware, async (req, res) => {
+  const { date, expenseDate, description, category = "Operación", amount, status = "pagado", notes = "" } = req.body;
+  if (!description || !Number.isFinite(Number(amount)) || Number(amount) < 0) return res.status(400).json({ message: "Descripción y monto válido requeridos" });
+  try { const r = await pool.query(`UPDATE report_expenses SET expense_date=$1, description=$2, category=$3, amount=$4, status=$5, notes=$6, updated_at=NOW() WHERE id=$7 RETURNING *`, [date || expenseDate || studioTodayKey(), description.trim(), category, Number(amount), status, notes, req.params.id]); if (!r.rows.length) return res.status(404).json({ message: "Egreso no encontrado" }); return res.json({ data: camelRow(r.rows[0]) }); }
+  catch (err) { return res.status(500).json({ message: "No se pudo actualizar el egreso" }); }
+});
+app.delete("/api/reports/expenses/:id", adminMiddleware, async (req, res) => {
+  try { const r = await pool.query("DELETE FROM report_expenses WHERE id=$1 RETURNING id", [req.params.id]); if (!r.rows.length) return res.status(404).json({ message: "Egreso no encontrado" }); return res.json({ data: { id: r.rows[0].id } }); }
+  catch (err) { return res.status(500).json({ message: "No se pudo eliminar el egreso" }); }
 });
 
 // ─── Reviews public endpoints & admin ───────────────────────────────────────

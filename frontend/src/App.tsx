@@ -122,7 +122,9 @@ const AppRoutes = () => {
         <Route path="/admin/staff" element={<Navigate to="/admin/classes" replace />} />
         <Route path="/admin/payments" element={<PaymentsPage />} />
         <Route path="/admin/orders" element={<Navigate to="/admin/payments" replace />} />
-        <Route path="/admin/reports" element={<ReportsPage />} />
+        <Route path="/admin/reports" element={<Navigate to="/admin/reports/overview" replace />} />
+        <Route path="/admin/reports/:view" element={<ReportsPage />} />
+        <Route path="/admin/reports/instructors/:instructorId" element={<ReportsPage />} />
         <Route path="/admin/settings" element={<SettingsPage />} />
         <Route path="/admin/discount-codes" element={<DiscountCodesPage />} />
 
